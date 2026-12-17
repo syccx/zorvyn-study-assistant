@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zorvyn 智能刷课助手
-// @version      1.0.0
+// @version      1.1.0
 // @description  Zorvyn 智能刷课助手：全新现代精简 UI，深度整合网课自动学习、大模型直连答题（AI与扩展）、防超星踢回首页、隐藏超星AI浮窗与常用文档解除复制。
 // @author       Zorvyn (Based on OCS & WindrunnerMax)
 // @license      MIT
@@ -109,6 +109,7 @@
   const CFG_COPY_ON_OCS = '__merged_copy_on_ocs';
   const CFG_BLOCK_CX_REDIRECT = '__merged_block_cx_redirect';
   const CFG_LLM_CONFIG = '__merged_llm_config';
+  const CFG_AUTO_DISCUSS = '__zv_auto_discuss';
 
   const getCfg = (k, def) => (typeof GM_getValue === 'function' ? GM_getValue(k, def) : def);
   const setCfg = (k, v) => { if (typeof GM_setValue === 'function') GM_setValue(k, v); };
@@ -1070,7 +1071,8 @@
       }
       script-panel-element .tag,
       script-panel-element [class*="ai-tag"],
-      script-panel-element .search-result-tag {
+      script-panel-element .search-result-tag,
+      script-panel-element span[style*="background"] {
         background: rgba(20, 184, 166, 0.22) !important;
         color: #5EEAD4 !important;
         border-color: #0D9488 !important;
@@ -1209,6 +1211,10 @@
           </span>
         </div>
         <label class="m-row">
+          <span>讨论题页自动 AI 原创回复</span>
+          <input type="checkbox" class="base-style-switch" id="m-auto-discuss">
+        </label>
+        <label class="m-row">
           <span>拦截超星强制跳转（防踢回首页）</span>
           <input type="checkbox" class="base-style-switch" id="m-block-cx">
         </label>
@@ -1229,6 +1235,7 @@
     const modelEl = wrap.querySelector('#m-model');
     const promptEl = wrap.querySelector('#m-prompt');
     const statusEl = wrap.querySelector('#m-status');
+    const autoDiscussEl = wrap.querySelector('#m-auto-discuss');
     const blockCxEl = wrap.querySelector('#m-block-cx');
     const copyOcsEl = wrap.querySelector('#m-copy-ocs');
 
@@ -1237,6 +1244,7 @@
     keyEl.value = llmCfg.apiKey || '';
     modelEl.value = llmCfg.model || '';
     promptEl.value = llmCfg.systemPrompt || DEFAULT_LLM_CONFIG.systemPrompt;
+    autoDiscussEl.checked = !!getCfg(CFG_AUTO_DISCUSS, true);
     blockCxEl.checked = !!getCfg(CFG_BLOCK_CX_REDIRECT, true);
     copyOcsEl.checked = !!getCfg(CFG_COPY_ON_OCS, false);
 
@@ -1313,6 +1321,11 @@
         navigator.clipboard.writeText(JSON.stringify(wrappers, null, 2)).catch(() => {});
         setStatus('⚠️ 自动写入失败，已将配置复制到剪贴板，请到「通用 → 全局设置 → 题库配置」粘贴。', 'err');
       }
+    });
+
+    autoDiscussEl.addEventListener('change', () => {
+      setCfg(CFG_AUTO_DISCUSS, autoDiscussEl.checked);
+      setStatus(autoDiscussEl.checked ? '已开启讨论题 AI 自动回复，打开超星话题详情页即可自动生成并提交。' : '已关闭讨论题 AI 自动回复。', 'ok');
     });
 
     blockCxEl.addEventListener('change', () => {
@@ -2019,6 +2032,146 @@
     setInterval(() => { if (document.visibilityState !== 'hidden') refreshStatus(); }, 2000);
     setTimeout(() => globalThis.__zorvynUpdateSnap(container), 800);
   };
+
+  // ===== 超星讨论题（groupweb.chaoxing.com/course/topic/...）AI 自动原创回复 =====
+  function __zorvynShowPageToast(msg, isErr) {
+    const el = document.createElement('div');
+    el.textContent = msg;
+    Object.assign(el.style, {
+      position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)',
+      zIndex: '2147483647', padding: '10px 18px', borderRadius: '999px',
+      fontSize: '13px', fontWeight: '600', color: '#fff',
+      background: isErr ? 'rgba(220,38,38,0.92)' : 'rgba(13,148,136,0.94)',
+      boxShadow: '0 8px 24px rgba(0,0,0,0.22)', pointerEvents: 'none',
+      fontFamily: '-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif'
+    });
+    document.body.appendChild(el);
+    setTimeout(() => { el.remove(); }, 4500);
+  }
+
+  async function __zorvynHandleChaoxingDiscussion() {
+    if (!/groupweb\.chaoxing\.com\/course\/topic\//i.test(location.href)) return;
+    if (!getCfg(CFG_AUTO_DISCUSS, true)) return;
+    const topicKey = location.pathname;
+    const replied = getCfg('__zv_replied_topics', []);
+    if (Array.isArray(replied) && replied.includes(topicKey)) return;
+
+    const llmCfg = loadLlmConfig();
+    if (!llmCfg.apiKey && !/127\.0\.0\.1|localhost/i.test(llmCfg.endpoint || '')) return;
+
+    await new Promise((r) => setTimeout(r, 2600));
+
+    // 读取话题标题
+    const titleEl = document.querySelector('h1, .topic-title, .topic_title, [class*="topicTitle"], [class*="title"]');
+    const title = (titleEl && titleEl.textContent || document.title || '').replace(/\s+/g, ' ').replace(/置顶|精华/g, '').trim();
+    if (!title || title.length < 4 || title === '话题详情') return;
+
+    // 抓取 1-2 条已有回复作为学科语境参考（不抄袭）
+    const samples = Array.from(document.querySelectorAll('[class*="reply"] p, [class*="content"] p, .reply-content, .content-text'))
+      .map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter((t) => t.length >= 15 && t.length <= 300)
+      .slice(0, 2);
+
+    __zorvynShowPageToast('Zorvyn：正在用 AI 生成原创讨论回复...');
+    const endpoint = normalizeEndpoint(llmCfg.endpoint);
+    const model = llmCfg.model || 'deepseek-flash';
+    const headers = { 'Content-Type': 'application/json' };
+    if (llmCfg.apiKey) headers.Authorization = 'Bearer ' + llmCfg.apiKey.trim();
+
+    const userPrompt = '讨论话题：' + title + (samples.length ? '\n（参考同学思路，请勿照抄，用自己的话重组：' + samples[0] + '）' : '');
+    let replyText = '';
+    try {
+      const r = await __zorvynGm({
+        method: 'POST', url: endpoint, headers, timeout: 60000, responseType: 'text',
+        data: JSON.stringify({
+          model, temperature: 0.7, max_tokens: 1024, stream: false,
+          messages: [
+            { role: 'system', content: '你是一名认真听课的大学生。请针对课程讨论话题写一段 80~150 字、准确、自然、原创的中文回复。直接输出一段纯文本正文，不要带“最终答案：”前缀，不要使用 Markdown 标题、加粗或列表符号。' },
+            { role: 'user', content: userPrompt }
+          ]
+        })
+      });
+      const json = JSON.parse(r.responseText || '{}');
+      const msg = json && json.choices && json.choices[0] && json.choices[0].message;
+      const raw = (msg && (msg.content || msg.reasoning_content)) || '';
+      replyText = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/\*\*/g, '').replace(/^(最终答案|答案|回复)\s*[:：]\s*/, '').trim();
+    } catch (e) {
+      __zorvynShowPageToast('Zorvyn：AI 生成讨论回复失败 - ' + e.message, true);
+      return;
+    }
+    if (!replyText || replyText.length < 10) return;
+
+    // 1. 点击右上角「回复」按钮展开输入框
+    const findBtn = (texts, scope = document) => Array.from(scope.querySelectorAll('button, a, div[role="button"], span'))
+      .find((el) => {
+        const t = (el.textContent || '').replace(/\s+/g, '').trim();
+        const rect = el.getBoundingClientRect();
+        return rect.width > 20 && rect.height > 14 && texts.includes(t);
+      });
+
+    const openBtn = findBtn(['回复', '发表回复', '写回复', '参与讨论']);
+    if (openBtn) {
+      openBtn.click();
+      await new Promise((r) => setTimeout(r, 900));
+    }
+
+    // 2. 填入回复内容（兼容 textarea / contenteditable / UEditor iframe）
+    let filled = false;
+    const ta = Array.from(document.querySelectorAll('textarea')).find((e) => e.offsetParent !== null);
+    if (ta) {
+      ta.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, replyText);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new Event('change', { bubbles: true }));
+      filled = true;
+    } else {
+      const ce = Array.from(document.querySelectorAll('[contenteditable="true"]')).find((e) => e.offsetParent !== null);
+      if (ce) {
+        ce.focus();
+        ce.textContent = replyText;
+        ce.dispatchEvent(new Event('input', { bubbles: true }));
+        filled = true;
+      } else {
+        for (const f of document.querySelectorAll('iframe')) {
+          try {
+            const b = f.contentDocument && f.contentDocument.body;
+            if (b && (b.isContentEditable || b.classList.contains('view'))) {
+              b.focus();
+              b.innerText = replyText;
+              b.dispatchEvent(new Event('input', { bubbles: true }));
+              filled = true;
+              break;
+            }
+          } catch (e) {}
+        }
+      }
+    }
+    if (!filled) {
+      navigator.clipboard.writeText(replyText).catch(() => {});
+      __zorvynShowPageToast('Zorvyn：已生成回复并复制到剪贴板，请手动粘贴提交', true);
+      return;
+    }
+
+    await new Promise((r) => setTimeout(r, 600));
+    // 3. 点击弹窗/编辑器内的提交按钮
+    const modalScope = (ta && ta.closest('.el-dialog, .ant-modal, [class*="modal"], [class*="dialog"], [class*="reply"], form')) || document;
+    const submitBtns = Array.from(modalScope.querySelectorAll('button, a, div[role="button"]')).filter((el) => {
+      const t = (el.textContent || '').replace(/\s+/g, '').trim();
+      const rect = el.getBoundingClientRect();
+      return rect.width > 20 && rect.height > 14 && el !== openBtn && ['发表', '提交', '发送', '确定', '发布', '回复'].includes(t);
+    });
+    const submitBtn = submitBtns[submitBtns.length - 1];
+    if (submitBtn) {
+      submitBtn.click();
+      const next = Array.isArray(replied) ? replied.slice(-199) : [];
+      next.push(topicKey);
+      setCfg('__zv_replied_topics', next);
+      __zorvynShowPageToast('Zorvyn：AI 已自动发表原创讨论回复！');
+    } else {
+      __zorvynShowPageToast('Zorvyn：已填入 AI 回复，请手动点一下「回复/发表」按钮');
+    }
+  }
 
   function runOcsModule() {
     try {
@@ -26399,6 +26552,10 @@ const infos = GM_info;
       GM_addStyle('.cx-robot-wrapper, #cx-robot-wrapper { display: none !important; }');
     }
     runOcsModule();
+    if (HOST === 'groupweb.chaoxing.com' && window.top === window.self) {
+      if (document.readyState === 'complete') __zorvynHandleChaoxingDiscussion();
+      else window.addEventListener('load', __zorvynHandleChaoxingDiscussion, { once: true });
+    }
     if (copyEnabled && copyOnOcs) runCopyUnlockerModule();
   } else {
     if (copyEnabled) runCopyUnlockerModule();
