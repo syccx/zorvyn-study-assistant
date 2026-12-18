@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zorvyn 智能刷课助手
-// @version      1.1.2
+// @version      1.1.3
 // @description  Zorvyn 智能刷课助手：全新现代精简 UI，深度整合网课自动学习、大模型直连答题（AI与扩展）、防超星踢回首页、隐藏超星AI浮窗与常用文档解除复制。
 // @author       Zorvyn (Based on OCS & WindrunnerMax)
 // @license      MIT
@@ -2128,14 +2128,21 @@
     const submitBtn = document.querySelector('.replyEdit .addReply');
     if (submitBtn) {
       const beforeCount = document.querySelectorAll('.topicDetail_replyItem').length;
-      submitBtn.click();
-      // 等待最多 6 秒确认回复确实提交成功（回复数增加或输入框清空）再记录已回复
       let confirmed = false;
-      for (let i = 0; i < 12; i++) {
-        await new Promise((r) => setTimeout(r, 500));
-        if (document.querySelectorAll('.topicDetail_replyItem').length > beforeCount || !(ta.value || '').trim()) {
-          confirmed = true;
-          break;
+      // 最多尝试提交 4 次（应对超星“发言太频繁”约 10-15 秒冷却限制）
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        submitBtn.click();
+        for (let i = 0; i < 10; i++) {
+          await new Promise((r) => setTimeout(r, 500));
+          if (document.querySelectorAll('.topicDetail_replyItem').length > beforeCount || !(ta.value || '').trim()) {
+            confirmed = true;
+            break;
+          }
+        }
+        if (confirmed) break;
+        if (attempt < 4) {
+          __zorvynShowPageToast('Zorvyn：触发超星发言频率限制，12 秒后自动重试（' + attempt + '/3）...');
+          await new Promise((r) => setTimeout(r, 12000));
         }
       }
       if (confirmed) {
@@ -2148,7 +2155,7 @@
           setTimeout(() => { try { window.close(); } catch (e) {} }, 2500);
         }
       } else {
-        __zorvynShowPageToast('Zorvyn：提交未确认（可能触发频率限制），稍后会自动重试', true);
+        __zorvynShowPageToast('Zorvyn：多次提交未确认，请手动点一下「回复」按钮', true);
       }
     } else {
       __zorvynShowPageToast('Zorvyn：已填入 AI 回复，请手动点一下右下角「回复」按钮');
@@ -2212,7 +2219,7 @@
           } else {
             window.open(target, '_blank');
           }
-          await new Promise((r) => setTimeout(r, 4000));
+          await new Promise((r) => setTimeout(r, 10000));
         }
       } finally {
         busy = false;
