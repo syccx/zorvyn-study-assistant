@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zorvyn 智能刷课助手
-// @version      1.2.0
+// @version      1.1.0
 // @description  Zorvyn 智能刷课助手：全新现代精简 UI，深度整合网课自动学习、大模型直连答题（AI与扩展）、防超星踢回首页、隐藏超星AI浮窗与常用文档解除复制。
 // @author       Zorvyn (Based on OCS & WindrunnerMax)
 // @license      MIT
