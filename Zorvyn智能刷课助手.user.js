@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zorvyn 智能刷课助手
-// @version      1.1.3
+// @version      1.1.4
 // @description  Zorvyn 智能刷课助手：全新现代精简 UI，深度整合网课自动学习、大模型直连答题（AI与扩展）、防超星踢回首页、隐藏超星AI浮窗与常用文档解除复制。
 // @author       Zorvyn (Based on OCS & WindrunnerMax)
 // @license      MIT
@@ -2208,9 +2208,11 @@
       walk(window);
       if (!urls.length) return;
       busy = true;
+      setCfg('__zv_discuss_busy_until', Date.now() + urls.length * 12000 + 10000);
       try {
         for (const item of urls) {
           if (!getCfg(CFG_AUTO_DISCUSS, true)) break;
+          setCfg('__zv_discuss_busy_until', Date.now() + 20000);
           openedAt.set(item.path, Date.now());
           retryCount.set(item.path, (retryCount.get(item.path) || 0) + 1);
           const target = item.url + (item.url.includes('?') ? '&' : '?') + 'zv_auto=1';
@@ -2223,9 +2225,11 @@
         }
       } finally {
         busy = false;
+        setCfg('__zv_discuss_busy_until', 0);
       }
     };
-    setInterval(scanAndOpen, 4000);
+    setTimeout(scanAndOpen, 1500);
+    setInterval(scanAndOpen, 3000);
   }
 
   function runOcsModule() {
@@ -21091,6 +21095,10 @@ ${content}</tr>
       }
     };
     if (CXProject.scripts.study.cfg.mode !== "manually") {
+      while (getCfg('__zv_discuss_busy_until', 0) > Date.now()) {
+        $console.info("检测到本页仍有讨论任务正在后台处理，暂缓跳转...");
+        await $.sleep(3e3);
+      }
       const msg2 = "页面任务点已完成，即将跳转。";
       lib.$message.success({ content: msg2 });
       $console.info(msg2);
