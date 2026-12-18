@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zorvyn 智能刷课助手
-// @version      1.1.0
+// @version      1.1.1
 // @description  Zorvyn 智能刷课助手：全新现代精简 UI，深度整合网课自动学习、大模型直连答题（AI与扩展）、防超星踢回首页、隐藏超星AI浮窗与常用文档解除复制。
 // @author       Zorvyn (Based on OCS & WindrunnerMax)
 // @license      MIT
@@ -2061,12 +2061,12 @@
     const llmCfg = loadLlmConfig();
     if (!llmCfg.apiKey && !/127\.0\.0\.1|localhost/i.test(llmCfg.endpoint || '')) return;
 
-    // 等待话题标题与回复框渲染完成
+    // 等待话题标题与回复框渲染完成（后台标签页可能被 Chrome 节流，最长等 20 秒）
     let titleEl = null;
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 40; i++) {
       titleEl = document.querySelector('.topicDetail_title');
-      if (titleEl && (titleEl.textContent || '').trim().length >= 3) break;
-      await new Promise((r) => setTimeout(r, 400));
+      if (titleEl && (titleEl.textContent || '').trim().length >= 3 && document.querySelector('.replyEdit textarea')) break;
+      await new Promise((r) => setTimeout(r, 500));
     }
     const title = (titleEl && titleEl.textContent || '')
       .replace(/\s+/g, ' ')
@@ -2127,30 +2127,46 @@
     await new Promise((r) => setTimeout(r, 700));
     const submitBtn = document.querySelector('.replyEdit .addReply');
     if (submitBtn) {
+      const beforeCount = document.querySelectorAll('.topicDetail_replyItem').length;
       submitBtn.click();
-      const next = Array.isArray(replied) ? replied.slice(-199) : [];
-      next.push(topicKey);
-      setCfg('__zv_replied_topics', next);
-      __zorvynShowPageToast('Zorvyn：AI 已自动发表原创讨论回复！');
-      if (/[?&]zv_auto=1\b/.test(location.search)) {
-        setTimeout(() => { try { window.close(); } catch (e) {} }, 3500);
+      // 等待最多 6 秒确认回复确实提交成功（回复数增加或输入框清空）再记录已回复
+      let confirmed = false;
+      for (let i = 0; i < 12; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        if (document.querySelectorAll('.topicDetail_replyItem').length > beforeCount || !(ta.value || '').trim()) {
+          confirmed = true;
+          break;
+        }
+      }
+      if (confirmed) {
+        const latest = getCfg('__zv_replied_topics', []);
+        const next = Array.isArray(latest) ? latest.slice(-199) : [];
+        if (!next.includes(topicKey)) next.push(topicKey);
+        setCfg('__zv_replied_topics', next);
+        __zorvynShowPageToast('Zorvyn：AI 已自动发表原创讨论回复！');
+        if (/[?&]zv_auto=1\b/.test(location.search)) {
+          setTimeout(() => { try { window.close(); } catch (e) {} }, 2500);
+        }
+      } else {
+        __zorvynShowPageToast('Zorvyn：提交未确认（可能触发频率限制），稍后会自动重试', true);
       }
     } else {
       __zorvynShowPageToast('Zorvyn：已填入 AI 回复，请手动点一下右下角「回复」按钮');
     }
   }
 
-  // 在超星学习页（/mycourse/studentstudy）自动扫描并后台打开未完成的讨论任务点
+  // 在超星学习页（/mycourse/studentstudy）自动扫描并后台打开未完成的讨论任务点（支持失败自动重试）
   function __zorvynWatchChapterDiscussions() {
-    if (!/mooc1\.chaoxing\.com\/mycourse\/studentstudy/i.test(location.href)) return;
+    if (!/chaoxing\.com\/mycourse\/studentstudy/i.test(location.href)) return;
     if (window.top !== window.self) return;
-    const opened = new Set();
+    const openedAt = new Map();
+    const retryCount = new Map();
     let busy = false;
     const scanAndOpen = async () => {
       if (busy || !getCfg(CFG_AUTO_DISCUSS, true)) return;
       const llmCfg = loadLlmConfig();
       if (!llmCfg.apiKey && !/127\.0\.0\.1|localhost/i.test(llmCfg.endpoint || '')) return;
-      const replied = getCfg('__zv_replied_topics', []);
+      const now = Date.now();
       const urls = [];
       const walk = (win) => {
         try {
@@ -2161,7 +2177,10 @@
             const u = box && box.getAttribute('data');
             if (u && (!fin || fin.value !== 'true')) {
               const path = new URL(u).pathname;
-              if (!opened.has(path) && !(Array.isArray(replied) && replied.includes(path))) {
+              const last = openedAt.get(path) || 0;
+              const tries = retryCount.get(path) || 0;
+              // 只要超星页面上仍显示未完成（黄点），超过 75 秒冷却就自动重试（最多 2 次）
+              if (now - last > 75000 && tries < 2) {
                 urls.push({ url: u, path });
               }
             }
@@ -2175,20 +2194,26 @@
       try {
         for (const item of urls) {
           if (!getCfg(CFG_AUTO_DISCUSS, true)) break;
-          opened.add(item.path);
+          // 如果本地曾记录过已回复但页面仍显示黄点，清除该条旧记录以便重试
+          const latest = getCfg('__zv_replied_topics', []);
+          if (Array.isArray(latest) && latest.includes(item.path)) {
+            setCfg('__zv_replied_topics', latest.filter((p) => p !== item.path));
+          }
+          openedAt.set(item.path, Date.now());
+          retryCount.set(item.path, (retryCount.get(item.path) || 0) + 1);
           const target = item.url + (item.url.includes('?') ? '&' : '?') + 'zv_auto=1';
           if (typeof GM_openInTab === 'function') {
             GM_openInTab(target, { active: false, insert: true, setParent: true });
           } else {
             window.open(target, '_blank');
           }
-          await new Promise((r) => setTimeout(r, 6000));
+          await new Promise((r) => setTimeout(r, 4000));
         }
       } finally {
         busy = false;
       }
     };
-    setInterval(scanAndOpen, 5000);
+    setInterval(scanAndOpen, 4000);
   }
 
   function runOcsModule() {
@@ -26574,7 +26599,7 @@ const infos = GM_info;
       if (document.readyState === 'complete') __zorvynHandleChaoxingDiscussion();
       else window.addEventListener('load', __zorvynHandleChaoxingDiscussion, { once: true });
     }
-    if (HOST === 'mooc1.chaoxing.com' && window.top === window.self) {
+    if (/\.chaoxing\.com$/i.test(HOST) && window.top === window.self) {
       __zorvynWatchChapterDiscussions();
     }
     if (copyEnabled && copyOnOcs) runCopyUnlockerModule();
