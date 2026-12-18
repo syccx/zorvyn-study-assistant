@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zorvyn 智能刷课助手
-// @version      1.1.0
+// @version      1.2.0
 // @description  Zorvyn 智能刷课助手：全新现代精简 UI，深度整合网课自动学习、大模型直连答题（AI与扩展）、防超星踢回首页、隐藏超星AI浮窗与常用文档解除复制。
 // @author       Zorvyn (Based on OCS & WindrunnerMax)
 // @license      MIT
@@ -69,6 +69,8 @@
 // @grant        GM_removeValueChangeListener
 // @grant        GM_addStyle
 // @grant        GM_registerMenuCommand
+// @grant        GM_openInTab
+// @grant        window.close
 //
 // @connect      *
 // ==/UserScript==
@@ -2059,18 +2061,24 @@
     const llmCfg = loadLlmConfig();
     if (!llmCfg.apiKey && !/127\.0\.0\.1|localhost/i.test(llmCfg.endpoint || '')) return;
 
-    await new Promise((r) => setTimeout(r, 2600));
+    // 等待话题标题与回复框渲染完成
+    let titleEl = null;
+    for (let i = 0; i < 15; i++) {
+      titleEl = document.querySelector('.topicDetail_title');
+      if (titleEl && (titleEl.textContent || '').trim().length >= 3) break;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    const title = (titleEl && titleEl.textContent || '')
+      .replace(/\s+/g, ' ')
+      .replace(/(?:置顶|精华)\s*$/g, '')
+      .trim();
+    if (!title || title.length < 3) return;
 
-    // 读取话题标题
-    const titleEl = document.querySelector('h1, .topic-title, .topic_title, [class*="topicTitle"], [class*="title"]');
-    const title = (titleEl && titleEl.textContent || document.title || '').replace(/\s+/g, ' ').replace(/置顶|精华/g, '').trim();
-    if (!title || title.length < 4 || title === '话题详情') return;
-
-    // 抓取 1-2 条已有回复作为学科语境参考（不抄袭）
-    const samples = Array.from(document.querySelectorAll('[class*="reply"] p, [class*="content"] p, .reply-content, .content-text'))
-      .map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim())
-      .filter((t) => t.length >= 15 && t.length <= 300)
-      .slice(0, 2);
+    // 抓取 1 条已有同学回复作为学科语境参考（跳过姓名/楼层前缀，绝不照抄）
+    const samples = Array.from(document.querySelectorAll('.topicDetail_replyItem'))
+      .map((e) => (e.innerText || '').replace(/\s+/g, ' ').replace(/^.*?第\d+楼\s*[\d\-:\s昨天今天前分钟小时]+/, '').trim())
+      .filter((t) => t.length >= 20 && t.length <= 400)
+      .slice(0, 1);
 
     __zorvynShowPageToast('Zorvyn：正在用 AI 生成原创讨论回复...');
     const endpoint = normalizeEndpoint(llmCfg.endpoint);
@@ -2078,15 +2086,15 @@
     const headers = { 'Content-Type': 'application/json' };
     if (llmCfg.apiKey) headers.Authorization = 'Bearer ' + llmCfg.apiKey.trim();
 
-    const userPrompt = '讨论话题：' + title + (samples.length ? '\n（参考同学思路，请勿照抄，用自己的话重组：' + samples[0] + '）' : '');
+    const userPrompt = '讨论话题：' + title + (samples.length ? '\n（参考同学要点，请勿照抄，用自己的话重组：' + samples[0].slice(0, 180) + '）' : '');
     let replyText = '';
     try {
       const r = await __zorvynGm({
         method: 'POST', url: endpoint, headers, timeout: 60000, responseType: 'text',
         data: JSON.stringify({
-          model, temperature: 0.7, max_tokens: 1024, stream: false,
+          model, temperature: 0.75, max_tokens: 1024, stream: false,
           messages: [
-            { role: 'system', content: '你是一名认真听课的大学生。请针对课程讨论话题写一段 80~150 字、准确、自然、原创的中文回复。直接输出一段纯文本正文，不要带“最终答案：”前缀，不要使用 Markdown 标题、加粗或列表符号。' },
+            { role: 'system', content: '你是一名认真听课的大学生。请针对课程讨论话题写一段 80~160 字、准确、自然、原创的中文回复。直接输出一段纯文本正文，不要带“最终答案：”前缀，不要使用 Markdown 标题、加粗或列表符号。' },
             { role: 'user', content: userPrompt }
           ]
         })
@@ -2101,76 +2109,86 @@
     }
     if (!replyText || replyText.length < 10) return;
 
-    // 1. 点击右上角「回复」按钮展开输入框
-    const findBtn = (texts, scope = document) => Array.from(scope.querySelectorAll('button, a, div[role="button"], span'))
-      .find((el) => {
-        const t = (el.textContent || '').replace(/\s+/g, '').trim();
-        const rect = el.getBoundingClientRect();
-        return rect.width > 20 && rect.height > 14 && texts.includes(t);
-      });
-
-    const openBtn = findBtn(['回复', '发表回复', '写回复', '参与讨论']);
-    if (openBtn) {
-      openBtn.click();
-      await new Promise((r) => setTimeout(r, 900));
-    }
-
-    // 2. 填入回复内容（兼容 textarea / contenteditable / UEditor iframe）
-    let filled = false;
-    const ta = Array.from(document.querySelectorAll('textarea')).find((e) => e.offsetParent !== null);
-    if (ta) {
-      ta.focus();
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-      setter.call(ta, replyText);
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      ta.dispatchEvent(new Event('change', { bubbles: true }));
-      filled = true;
-    } else {
-      const ce = Array.from(document.querySelectorAll('[contenteditable="true"]')).find((e) => e.offsetParent !== null);
-      if (ce) {
-        ce.focus();
-        ce.textContent = replyText;
-        ce.dispatchEvent(new Event('input', { bubbles: true }));
-        filled = true;
-      } else {
-        for (const f of document.querySelectorAll('iframe')) {
-          try {
-            const b = f.contentDocument && f.contentDocument.body;
-            if (b && (b.isContentEditable || b.classList.contains('view'))) {
-              b.focus();
-              b.innerText = replyText;
-              b.dispatchEvent(new Event('input', { bubbles: true }));
-              filled = true;
-              break;
-            }
-          } catch (e) {}
-        }
-      }
-    }
-    if (!filled) {
+    // 定位超星话题详情页真实回复框（.replyEdit textarea[placeholder="回复话题"]）
+    const ta = document.querySelector('.replyEdit textarea[placeholder="回复话题"], .replyEdit textarea');
+    if (!ta) {
       navigator.clipboard.writeText(replyText).catch(() => {});
-      __zorvynShowPageToast('Zorvyn：已生成回复并复制到剪贴板，请手动粘贴提交', true);
+      __zorvynShowPageToast('Zorvyn：未找到回复框，已复制到剪贴板请手动粘贴', true);
       return;
     }
+    ta.scrollIntoView({ behavior: 'instant', block: 'center' });
+    ta.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(ta, replyText);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'a' }));
+    ta.dispatchEvent(new Event('change', { bubbles: true }));
 
-    await new Promise((r) => setTimeout(r, 600));
-    // 3. 点击弹窗/编辑器内的提交按钮
-    const modalScope = (ta && ta.closest('.el-dialog, .ant-modal, [class*="modal"], [class*="dialog"], [class*="reply"], form')) || document;
-    const submitBtns = Array.from(modalScope.querySelectorAll('button, a, div[role="button"]')).filter((el) => {
-      const t = (el.textContent || '').replace(/\s+/g, '').trim();
-      const rect = el.getBoundingClientRect();
-      return rect.width > 20 && rect.height > 14 && el !== openBtn && ['发表', '提交', '发送', '确定', '发布', '回复'].includes(t);
-    });
-    const submitBtn = submitBtns[submitBtns.length - 1];
+    await new Promise((r) => setTimeout(r, 700));
+    const submitBtn = document.querySelector('.replyEdit .addReply');
     if (submitBtn) {
       submitBtn.click();
       const next = Array.isArray(replied) ? replied.slice(-199) : [];
       next.push(topicKey);
       setCfg('__zv_replied_topics', next);
       __zorvynShowPageToast('Zorvyn：AI 已自动发表原创讨论回复！');
+      if (/[?&]zv_auto=1\b/.test(location.search)) {
+        setTimeout(() => { try { window.close(); } catch (e) {} }, 3500);
+      }
     } else {
-      __zorvynShowPageToast('Zorvyn：已填入 AI 回复，请手动点一下「回复/发表」按钮');
+      __zorvynShowPageToast('Zorvyn：已填入 AI 回复，请手动点一下右下角「回复」按钮');
     }
+  }
+
+  // 在超星学习页（/mycourse/studentstudy）自动扫描并后台打开未完成的讨论任务点
+  function __zorvynWatchChapterDiscussions() {
+    if (!/mooc1\.chaoxing\.com\/mycourse\/studentstudy/i.test(location.href)) return;
+    if (window.top !== window.self) return;
+    const opened = new Set();
+    let busy = false;
+    const scanAndOpen = async () => {
+      if (busy || !getCfg(CFG_AUTO_DISCUSS, true)) return;
+      const llmCfg = loadLlmConfig();
+      if (!llmCfg.apiKey && !/127\.0\.0\.1|localhost/i.test(llmCfg.endpoint || '')) return;
+      const replied = getCfg('__zv_replied_topics', []);
+      const urls = [];
+      const walk = (win) => {
+        try {
+          const doc = win.document;
+          if (doc.location.href.includes('/bbscircle/chapter')) {
+            const fin = doc.getElementById('isFinished');
+            const box = doc.getElementById('topicMainDiv');
+            const u = box && box.getAttribute('data');
+            if (u && (!fin || fin.value !== 'true')) {
+              const path = new URL(u).pathname;
+              if (!opened.has(path) && !(Array.isArray(replied) && replied.includes(path))) {
+                urls.push({ url: u, path });
+              }
+            }
+          }
+          for (const f of doc.querySelectorAll('iframe')) walk(f.contentWindow);
+        } catch (e) {}
+      };
+      walk(window);
+      if (!urls.length) return;
+      busy = true;
+      try {
+        for (const item of urls) {
+          if (!getCfg(CFG_AUTO_DISCUSS, true)) break;
+          opened.add(item.path);
+          const target = item.url + (item.url.includes('?') ? '&' : '?') + 'zv_auto=1';
+          if (typeof GM_openInTab === 'function') {
+            GM_openInTab(target, { active: false, insert: true, setParent: true });
+          } else {
+            window.open(target, '_blank');
+          }
+          await new Promise((r) => setTimeout(r, 6000));
+        }
+      } finally {
+        busy = false;
+      }
+    };
+    setInterval(scanAndOpen, 5000);
   }
 
   function runOcsModule() {
@@ -26555,6 +26573,9 @@ const infos = GM_info;
     if (HOST === 'groupweb.chaoxing.com' && window.top === window.self) {
       if (document.readyState === 'complete') __zorvynHandleChaoxingDiscussion();
       else window.addEventListener('load', __zorvynHandleChaoxingDiscussion, { once: true });
+    }
+    if (HOST === 'mooc1.chaoxing.com' && window.top === window.self) {
+      __zorvynWatchChapterDiscussions();
     }
     if (copyEnabled && copyOnOcs) runCopyUnlockerModule();
   } else {
