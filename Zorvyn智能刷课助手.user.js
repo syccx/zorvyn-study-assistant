@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zorvyn 智能刷课助手
-// @version      1.1.1
+// @version      1.1.2
 // @description  Zorvyn 智能刷课助手：全新现代精简 UI，深度整合网课自动学习、大模型直连答题（AI与扩展）、防超星踢回首页、隐藏超星AI浮窗与常用文档解除复制。
 // @author       Zorvyn (Based on OCS & WindrunnerMax)
 // @license      MIT
@@ -2167,6 +2167,7 @@
       const llmCfg = loadLlmConfig();
       if (!llmCfg.apiKey && !/127\.0\.0\.1|localhost/i.test(llmCfg.endpoint || '')) return;
       const now = Date.now();
+      const replied = getCfg('__zv_replied_topics', []);
       const urls = [];
       const walk = (win) => {
         try {
@@ -2175,12 +2176,21 @@
             const fin = doc.getElementById('isFinished');
             const box = doc.getElementById('topicMainDiv');
             const u = box && box.getAttribute('data');
-            if (u && (!fin || fin.value !== 'true')) {
+            // 双重判定：同时检查外层 knowledge/cards 的 .ans-job-finished 绿勾与内层 #isFinished
+            let outerDone = false;
+            try {
+              const insertFrame = win.frameElement && win.frameElement.ownerDocument.defaultView.frameElement;
+              const ct = insertFrame && insertFrame.closest && insertFrame.closest('.ans-attach-ct');
+              if (ct) {
+                const icon = ct.querySelector('.ans-job-icon');
+                outerDone = ct.classList.contains('ans-job-finished') || !!(icon && /已完成/.test(icon.getAttribute('aria-label') || ''));
+              }
+            } catch (e) {}
+            if (u && !outerDone && (!fin || fin.value !== 'true')) {
               const path = new URL(u).pathname;
               const last = openedAt.get(path) || 0;
               const tries = retryCount.get(path) || 0;
-              // 只要超星页面上仍显示未完成（黄点），超过 75 秒冷却就自动重试（最多 2 次）
-              if (now - last > 75000 && tries < 2) {
+              if (!(Array.isArray(replied) && replied.includes(path)) && now - last > 75000 && tries < 2) {
                 urls.push({ url: u, path });
               }
             }
@@ -2194,11 +2204,6 @@
       try {
         for (const item of urls) {
           if (!getCfg(CFG_AUTO_DISCUSS, true)) break;
-          // 如果本地曾记录过已回复但页面仍显示黄点，清除该条旧记录以便重试
-          const latest = getCfg('__zv_replied_topics', []);
-          if (Array.isArray(latest) && latest.includes(item.path)) {
-            setCfg('__zv_replied_topics', latest.filter((p) => p !== item.path));
-          }
           openedAt.set(item.path, Date.now());
           retryCount.set(item.path, (retryCount.get(item.path) || 0) + 1);
           const target = item.url + (item.url.includes('?') ? '&' : '?') + 'zv_auto=1';
